@@ -280,7 +280,9 @@ final class Repository: ObservableObject {
         let registeredWhoops = paired.filter {
             $0.brand.caseInsensitiveCompare("WHOOP") == .orderedSame
         }.map(\.id)
+        // Fork: the owner's Garmin history, read last so a worn strap always wins.
         return Self.rawWhoopSourceIds(activeDeviceId: deviceId, registeredWhoopIds: registeredWhoops)
+            + [MyServer.source]
     }
 
     /// Every namespace the Workouts list reads a row out of, in read order, duplicates collapsed.

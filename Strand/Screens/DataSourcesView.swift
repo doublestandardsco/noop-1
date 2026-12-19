@@ -10,6 +10,10 @@ struct DataSourcesView: View {
     @EnvironmentObject var model: AppModel
     @EnvironmentObject var repo: Repository
     @EnvironmentObject var live: LiveState
+    // Fork: the owner's own server (Garmin + scale). See MyServer.
+    @ObservedObject private var myServer = MyServer.shared
+    @State private var serverAddress = ""
+    @State private var serverToken = ""
     @State private var showingImporter = false
     @State private var importTarget: ImportTarget = .whoop
     // Nutrition CSV import state — local to this screen (the import is a quick, self-contained
@@ -91,6 +95,7 @@ struct DataSourcesView: View {
                        // built cards — that observation can't be removed here (see the lane-B2 note).
                        lazy: true) {
             VStack(alignment: .leading, spacing: NoopMetrics.sectionSpacing) {
+                myServerCard.staggeredAppear(index: 0)
                 whoopCard.staggeredAppear(index: 0)
                 appleHealthCard.staggeredAppear(index: 1)
                 xiaomiCard.staggeredAppear(index: 2)
@@ -329,6 +334,46 @@ struct DataSourcesView: View {
         }
     }
     #endif // OURA_CLOUD_IMPORT
+
+    private var myServerCard: some View {
+        card(title: String(localized: "My server"), icon: "server.rack", tint: StrandPalette.metricCyan,
+             subtitle: String(localized: "Your Garmin sleep, HRV, heart rate and workouts, plus your scale weights, from your own server. Updates when you open the app and the server is reachable.")) {
+            VStack(alignment: .leading, spacing: 8) {
+                if myServer.isConnected {
+                    HStack {
+                        Button { Task { await myServer.syncNow(model: model) } } label: {
+                            Label("Sync now", systemImage: "arrow.clockwise")
+                        }
+                        .buttonStyle(NoopButtonStyle(.primary))
+                        Button(role: .destructive) { Task { await myServer.disconnect(model: model) } } label: {
+                            Label("Disconnect", systemImage: "xmark.circle")
+                        }
+                        .buttonStyle(NoopButtonStyle(.destructive))
+                    }
+                } else {
+                    TextField("https://", text: $serverAddress)
+                        .textFieldStyle(.roundedBorder)
+                        .autocorrectionDisabled()
+                        #if os(iOS)
+                        .keyboardType(.URL)
+                        .textInputAutocapitalization(.never)
+                        #endif
+                        .accessibilityLabel("Server address")
+                    SecureField("Token", text: $serverToken)
+                        .textFieldStyle(.roundedBorder)
+                    Button {
+                        Task {
+                            await myServer.connect(address: serverAddress, token: serverToken, model: model)
+                            if myServer.isConnected { serverToken = "" }
+                        }
+                    } label: { Label("Connect", systemImage: "link") }
+                        .buttonStyle(NoopButtonStyle(.primary))
+                }
+                if let s = myServer.status { Text(s).font(.caption).foregroundStyle(.secondary) }
+            }
+            .disabled(myServer.busy)
+        }
+    }
 
     private func presentImporter(_ target: ImportTarget) {
         importTarget = target

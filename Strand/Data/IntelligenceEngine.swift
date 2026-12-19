@@ -2470,10 +2470,25 @@ final class IntelligenceEngine: ObservableObject {
                 .sorted { $0.day < $1.day }
             guard !rows.isEmpty else { continue }
             let byDay = Dictionary(rows.map { ($0.day, $0) }, uniquingKeysWith: { a, _ in a })
+            // Fork: our server also delivers all-day heart rate, so Effort can be scored, and a day counts
+            // as soon as it has Effort rather than staying blank until Charge has enough nights.
+            let hrByDay = source != MyServer.source ? [:] : Dictionary(
+                grouping: (try? await store.hrSamples(deviceId: source,
+                                                      from: nowLocalMidnight - (maxDays - 1) * 86_400,
+                                                      to: nowLocalMidnight + 86_400, limit: maxDays * 1_440)) ?? [],
+                by: { ($0.ts + tzOffset) / 86_400 })
+            let strainByDay = Dictionary(hrByDay.map { day, hr -> (String, Double?) in
+                let key = AnalyticsEngine.dayString(day * 86_400)
+                return (key, StrainScorer.strain(
+                    hr, maxHR: profile.effortHRmax,
+                    restingHR: byDay[key]?.restingHr.map(Double.init) ?? StrainScorer.defaultRestingHR,
+                    method: effortMethodGlobal, sex: up.sex))
+            }, uniquingKeysWith: { a, _ in a })
             for w in Self.watchRecoveries(appleRows: rows, strapRecoveryDays: importScoredDays) {
-                guard let recovery = w.recovery, let row = byDay[w.day] else { continue }
-                let scored = row.with(recovery: recovery, skinTempDevC: row.skinTempDevC,
-                                      skinTempC: row.skinTempC)
+                let strain = strainByDay[w.day] ?? nil
+                guard let row = byDay[w.day], w.recovery != nil || strain != nil else { continue }
+                let recovery = w.recovery
+                let scored = row.with(recovery: recovery, strain: strain)
                 dailies.append(scored)
                 importScoredDays.insert(w.day)
                 resolvedScoreOwnerByDay[w.day] = source
@@ -3575,6 +3590,17 @@ extension DailyMetric {
                     spo2Pct: spo2Pct, skinTempDevC: skinTempDevC, respRateBpm: resp,
                     steps: steps, activeKcalEst: activeKcalEst,
                     spo2Red: spo2Red, spo2Ir: spo2Ir, avgSdnn: sdnn, skinTempC: skinTempC,
+                    sleepHrOnly: sleepHrOnly)
+    }
+
+    /// Rebuild with the scores of an imported day, leaving its readings untouched.
+    func with(recovery r: Double?, strain st: Double?) -> DailyMetric {
+        DailyMetric(day: day, totalSleepMin: totalSleepMin, efficiency: efficiency, deepMin: deepMin,
+                    remMin: remMin, lightMin: lightMin, disturbances: disturbances, restingHr: restingHr,
+                    avgHrv: avgHrv, recovery: r, strain: st ?? strain, exerciseCount: exerciseCount,
+                    spo2Pct: spo2Pct, skinTempDevC: skinTempDevC, respRateBpm: respRateBpm,
+                    steps: steps, activeKcalEst: activeKcalEst,
+                    spo2Red: spo2Red, spo2Ir: spo2Ir, avgSdnn: avgSdnn, skinTempC: skinTempC,
                     sleepHrOnly: sleepHrOnly)
     }
 
