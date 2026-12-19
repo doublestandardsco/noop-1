@@ -6,9 +6,6 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
-concurrency:
-  group: my-server
-  cancel-in-progress: true
 jobs:
   test:
     runs-on: macos-15

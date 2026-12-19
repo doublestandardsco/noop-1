@@ -280,9 +280,23 @@ final class Repository: ObservableObject {
         let registeredWhoops = paired.filter {
             $0.brand.caseInsensitiveCompare("WHOOP") == .orderedSame
         }.map(\.id)
-        // Fork: the owner's Garmin history, read last so a worn strap always wins.
         return Self.rawWhoopSourceIds(activeDeviceId: deviceId, registeredWhoopIds: registeredWhoops)
-            + [MyServer.source]
+    }
+
+    /// Fork: heart rate and workouts also come from the owner's server, read last so a strap wins a tie.
+    private func heartReadIds(store: WhoopStore) -> [String] {
+        rawPhysiologyReadIds(store: store) + [MyServer.source]
+    }
+
+    /// Fork: the server's nights fill only the days no strap covers.
+    private func fillWithServerSleep(_ nights: [CachedSleepSession], store: WhoopStore,
+                                     from: Int, to: Int) async -> [CachedSleepSession] {
+        func endDay(_ s: CachedSleepSession) -> String {
+            Self.localDayKey(Date(timeIntervalSince1970: TimeInterval(s.endTs)))
+        }
+        let covered = Set(nights.map(endDay))
+        return nights + (await unionRawSleepBlocks(store: store, ids: [MyServer.source], from: from, to: to))
+            .filter { !covered.contains(endDay($0)) }
     }
 
     /// Every namespace the Workouts list reads a row out of, in read order, duplicates collapsed.
@@ -495,7 +509,8 @@ final class Repository: ObservableObject {
     /// Computed ("-noop") sleep sessions across every registered WHOOP source, keeping ALL sessions per day
     /// and collapsing near-identical nights recorded under different computed siblings.
     private func unionComputedSleepSessions(store: WhoopStore, from: Int, to: Int, limit: Int = 4000) async -> [CachedSleepSession] {
-        Self.dedupBlocks(await unionRawSleepBlocks(store: store, ids: rawComputedReadIds(store: store), from: from, to: to, limit: limit))
+        await fillWithServerSleep(Self.dedupBlocks(await unionRawSleepBlocks(store: store, ids: rawComputedReadIds(store: store), from: from, to: to, limit: limit)),
+                                  store: store, from: from, to: to)
     }
 
     /// ALL sleep blocks across `ids` for a ts range, concatenated (NOT collapsed to one per day, used by
@@ -725,7 +740,8 @@ final class Repository: ObservableObject {
     /// stream, so the source-only fold in IntelligenceEngine scores them from the daily aggregate vs the
     /// person's own baseline. Matches `WearableBrand.sourceId` plus Health Connect (Android imports HC's
     /// daily metrics under the strap source, but a sideloaded/standalone HC source id is covered too).
-    static let wearableImportSources = ["oura-import", "fitbit-import", "garmin-import", "oura-api", healthConnectSource]
+    static let wearableImportSources = ["oura-import", "fitbit-import", "garmin-import", "oura-api", healthConnectSource,
+                                        MyServer.source]
 
     /// `yyyy-MM-dd` in the device's local zone, matching how `DailyMetric.day` is stored.
     // `nonisolated` so pure callers off the main actor (e.g. the extracted `SleepModel.build`) can key a
@@ -1229,7 +1245,7 @@ final class Repository: ObservableObject {
     func hrFingerprintUnion(from: Int, to: Int) async -> String {
         guard let store = await ensureStore() else { return "" }
         var parts: [String] = []
-        for id in rawPhysiologyReadIds(store: store) {
+        for id in heartReadIds(store: store) {
             let fp = (try? await store.hrFingerprint(deviceId: id, from: from, to: to)) ?? (count: 0, maxTs: 0)
             parts.append("\(id):\(fp.count):\(fp.maxTs)")
         }
@@ -1241,7 +1257,7 @@ final class Repository: ObservableObject {
         // UNION the active strap + canonical so the HR trend renders whether the landed day's raw sits under
         // the re-added strap (live) or the canonical history. Deduped by ts (active strap wins) so an overlap
         // never double-counts; sorted ascending. Single-device install reads one id (byte-identical).
-        let ids = rawPhysiologyReadIds(store: store)
+        let ids = heartReadIds(store: store)
         guard ids.count != 1 else {
             return (try? await store.hrSamples(deviceId: deviceId, from: from, to: to, limit: limit)) ?? []
         }
@@ -1307,7 +1323,7 @@ final class Repository: ObservableObject {
         // UNION all registered WHOOP straps + canonical for the trend chart. Per bucket-start the active strap wins; a
         // raw HR window almost never overlaps between the two namespaces (different time periods), so the
         // per-bucket mean stays faithful. Single-device install reads one id (byte-identical).
-        return await hrBuckets(deviceIds: rawPhysiologyReadIds(store: store), from: from, to: to,
+        return await hrBuckets(deviceIds: heartReadIds(store: store), from: from, to: to,
                                bucketSeconds: bucketSeconds)
     }
 
@@ -1398,7 +1414,9 @@ final class Repository: ObservableObject {
         // one per day, this view expands split sleeps), but collapsing a night recorded under BOTH union
         // ids even when the recorded bounds differ slightly.
         let imported = Self.dedupBlocks(await unionRawSleepBlocks(store: store, ids: rawIds, from: lo, to: hi))
-        let computed = Self.dedupBlocks(await unionRawSleepBlocks(store: store, ids: rawComputedIds, from: lo, to: hi))
+        let computed = await fillWithServerSleep(
+            Self.dedupBlocks(await unionRawSleepBlocks(store: store, ids: rawComputedIds, from: lo, to: hi)),
+            store: store, from: lo, to: hi)
         let cal = Calendar.current
         func endDay(_ s: CachedSleepSession) -> Date {
             cal.startOfDay(for: Date(timeIntervalSince1970: TimeInterval(s.endTs)))
@@ -1516,7 +1534,9 @@ final class Repository: ObservableObject {
         let rawIds = rawPhysiologyReadIds(store: store)
         let rawComputedIds = rawComputedReadIds(store: store)
         let imported = Self.dedupBlocks(await unionRawSleepBlocks(store: store, ids: rawIds, from: lo, to: hi))
-        let computed = Self.dedupBlocks(await unionRawSleepBlocks(store: store, ids: rawComputedIds, from: lo, to: hi))
+        let computed = await fillWithServerSleep(
+            Self.dedupBlocks(await unionRawSleepBlocks(store: store, ids: rawComputedIds, from: lo, to: hi)),
+            store: store, from: lo, to: hi)
         let offsetSec = TimeZone.current.secondsFromGMT()
         let blocks = (imported + computed).compactMap { s -> SleepStageTotals.HistoryBlock? in
             let start = s.effectiveStartTs, end = s.endTs
@@ -1851,7 +1871,14 @@ final class Repository: ObservableObject {
         if source == canonicalDeviceId {
             pts = await unionMetricSeries(store: store, key: key, from: from, to: to)
         } else {
-            pts = (try? await store.metricSeries(deviceId: source, key: key, from: from, to: to)) ?? []
+            var own = (try? await store.metricSeries(deviceId: source, key: key, from: from, to: to)) ?? []
+            if source == Self.appleHealthSource, key == "weight" {   // Fork: scale weights fill Apple's gaps
+                let covered = Set(own.map(\.day))
+                own += ((try? await store.metricSeries(deviceId: MyServer.source, key: key, from: from, to: to)) ?? [])
+                    .filter { !covered.contains($0.day) }
+                own.sort { $0.day < $1.day }
+            }
+            pts = own
         }
         return pts.map { ($0.day, $0.value) }
     }
@@ -1992,7 +2019,7 @@ final class Repository: ObservableObject {
         guard to > from, let store = await ensureStore() else { return .empty }
         // Default (no explicit source) → the complete worn WHOOP timeline: active, every registered prior
         // strap, then canonical history. An explicit per-source page still reads that source verbatim.
-        let unionIds: [String] = source.map { [$0] } ?? rawPhysiologyReadIds(store: store)
+        let unionIds: [String] = source.map { [$0] } ?? heartReadIds(store: store)
         let bucket = Self.timelineBucketSeconds(spanSeconds: to - from, targetPoints: targetPoints)
         let isRaw = bucket <= 1
 
@@ -2393,6 +2420,7 @@ final class Repository: ObservableObject {
             // byte-identical to Android's, where it makes a Health-Connect-only weight history resolve in
             // Compare (#443). A real Apple export still wins per day; HC fills the rest.
             candidates.append(MetricSourceCandidate(source: healthConnectSource, key: key))
+            if key == "weight" { candidates.append(MetricSourceCandidate(source: MyServer.source, key: key)) }
             if noopComputedCanFillAppleMetric(key) {
                 candidates.append(MetricSourceCandidate(source: computedSource, key: key))
             }
@@ -2779,7 +2807,7 @@ final class Repository: ObservableObject {
         // row lives. Covers each raw id, its computed `-noop` sibling, Apple Health, imported lifting
         // sessions (Hevy / Liftosaur) and imported activity FILES (#29: FIT / GPX / TCX, or a successful
         // file import never appears here at all). HR is reconciled from the strap trace at the end.
-        for id in Self.workoutNamespaces(rawIds: rawPhysiologyReadIds(store: store)) {
+        for id in Self.workoutNamespaces(rawIds: heartReadIds(store: store)) {
             rows += (try? await store.workouts(deviceId: id, from: lo, to: hi, limit: 5000)) ?? []
         }
         rows = Self.dedupWorkoutsByNaturalKey(rows)

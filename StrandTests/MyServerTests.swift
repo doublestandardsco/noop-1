@@ -75,13 +75,36 @@ final class MyServerTests: XCTestCase {
     }
 
     func testWorkoutsAndWeightsReachTheAppsOwnLists() async throws {
-        let (store, _, _) = try await score(nights: 1)
+        let (store, repo, _) = try await score(nights: 1)
         let workouts = try await store.workouts(deviceId: MyServer.source, from: 0, to: Int(Int32.max), limit: 10)
         XCTAssertEqual(workouts.map(\.sport), ["Strength Training"])
         XCTAssertEqual(workouts.first?.avgHr, 165)
-        let weights = try await store.metricSeries(deviceId: Repository.appleHealthSource, key: "weight",
-                                                   from: key(1), to: key(1))
+        let weights = await repo.series(key: "weight", source: Repository.appleHealthSource, days: 5)
         XCTAssertEqual(weights.map(\.value), [12.04], "the day keeps its latest weigh-in")
+
+        _ = try await store.upsertMetricSeries([MetricPoint(day: key(1), key: "weight", value: 13)],
+                                               deviceId: Repository.appleHealthSource)
+        let withApple = await repo.series(key: "weight", source: Repository.appleHealthSource, days: 5)
+        XCTAssertEqual(withApple.map(\.value), [13], "Apple Health's own reading wins its day")
+    }
+
+    func testASyncReplacesOnlyItsOwnCopy() async throws {
+        let (store, repo, _) = try await score(nights: 3)
+        let imported = DailyMetric(day: key(2), totalSleepMin: 400, efficiency: nil, deepMin: nil, remMin: nil,
+                                   lightMin: nil, disturbances: nil, restingHr: 70, avgHrv: 33, recovery: nil,
+                                   strain: nil, exerciseCount: nil)
+        _ = try await store.upsertDailyMetrics([imported], deviceId: "garmin-import")
+        try await MyServer.save(export(nights: 2), into: store)   // the server no longer has the third night
+        let nights = await repo.allSleepSessions()
+        XCTAssertEqual(nights.count, 2)
+        let kept = try await store.dailyMetrics(deviceId: "garmin-import", from: key(2), to: key(2))
+        XCTAssertEqual(kept.first?.restingHr, 70, "a Garmin file import is left alone")
+
+        let empty = try JSONDecoder().decode(MyServer.Export.self, from: Data(
+            #"{"days":[],"hrv":[],"sleeps":[],"workouts":[],"weights":[],"heartRate":[]}"#.utf8))
+        do { try await MyServer.save(empty, into: store); XCTFail("an empty server must be refused") } catch {}
+        let after = await repo.allSleepSessions()
+        XCTAssertEqual(after.count, 2)
     }
 
     func testOnlyHttpsAddressesAreAccepted() {

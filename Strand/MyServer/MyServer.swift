@@ -8,7 +8,8 @@ import WhoopStore
 @MainActor
 final class MyServer: ObservableObject {
     static let shared = MyServer()
-    nonisolated static let source = "garmin-import"
+    /// Its own source, so replacing or removing it never touches a Garmin file import or Apple Health.
+    nonisolated static let source = "garmin-server"
 
     struct Login: Codable { let url: URL; let token: String }
 
@@ -92,12 +93,14 @@ final class MyServer: ObservableObject {
         }
     }
 
-    /// Weights stay: they share Apple Health's weight history, which this must not erase.
     func disconnect(model: AppModel) async {
         guard !busy else { return }
         busy = true
         defer { busy = false }
-        SecItemDelete(Self.keychain as CFDictionary)
+        let deleted = SecItemDelete(Self.keychain as CFDictionary)
+        guard deleted == errSecSuccess || deleted == errSecItemNotFound else {
+            status = String(localized: "Could not remove the saved token. Try again."); return
+        }
         isConnected = false
         do {
             try await model.repo.storeHandle()?.deleteAllData(deviceId: Self.source)
@@ -115,7 +118,7 @@ final class MyServer: ObservableObject {
         request.setValue("Bearer \(login.token)", forHTTPHeaderField: "Authorization")
         let session = URLSession(configuration: .ephemeral)   // keeps health data out of the on-disk cache
         defer { session.finishTasksAndInvalidate() }
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await session.data(for: request, delegate: NoRedirects())
         let code = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard code == 200 else {
             throw Failure(errorDescription: code == 401 || code == 403
@@ -125,13 +128,26 @@ final class MyServer: ObservableObject {
         return try JSONDecoder().decode(Export.self, from: data)
     }
 
+    /// The token goes to the saved address and nowhere else.
+    private final class NoRedirects: NSObject, URLSessionTaskDelegate {
+        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+            completionHandler(nil)
+        }
+    }
+
     // MARK: Save
 
+    /// Replaces the last copy with the server's full history, so its corrections and removals arrive too.
     /// Writes raw readings only. Charge, Effort and Rest are NOOP's own work, done afterwards.
     ///
     /// The source is deliberately NOT registered as a device. A registered device with heart rate can own a
     /// day in the strap scoring loop, which would drop Garmin's overnight HRV and leave Charge empty.
     nonisolated static func save(_ export: Export, into store: WhoopStore) async throws {
+        guard !export.days.isEmpty else {   // an emptied server must not empty the phone
+            throw Failure(errorDescription: String(localized: "The server has no Garmin days yet. Nothing was changed."))
+        }
+        try await store.deleteAllData(deviceId: source)
         let days = Dictionary(export.days.map { ($0.day, $0) }, uniquingKeysWith: { $1 })
         let hrv = Dictionary(export.hrv.map { ($0.day, $0.ms) }, uniquingKeysWith: { $1 })
         let nights = Dictionary(export.sleeps.map { ($0.day, $0) }, uniquingKeysWith: { $1 })
@@ -166,11 +182,12 @@ final class MyServer: ObservableObject {
                        zonesJSON: nil, notes: nil, steps: nil)
         }, deviceId: source)
 
-        // Every weight chart reads this one series. Oldest first, so a day keeps its latest weigh-in.
-        _ = try await store.upsertMetricSeries(export.weights.sorted { $0.at < $1.at }.map {
+        // Oldest first, so a day keeps its latest weigh-in.
+        _ = try await store.upsertMetricSeries(export.weights.filter { (2...400).contains($0.kg) }
+            .sorted { $0.at < $1.at }.map {
             MetricPoint(day: Repository.localDayKey(Date(timeIntervalSince1970: TimeInterval($0.at))),
                         key: "weight", value: $0.kg)
-        }, deviceId: Repository.appleHealthSource)
+        }, deviceId: source)
     }
 
     /// Asleep share of time in bed, 0 to 1, the scale the Rest score expects.
