@@ -28,6 +28,8 @@ final class MyServer: ObservableObject {
         struct Weight: Decodable { let at: Int; let kg: Double }
         let days: [Day], hrv: [Hrv], sleeps: [Sleep], workouts: [Workout], weights: [Weight]
         let heartRate: [[Int]]
+        /// Every day the server knows. The reply is the whole history, so a day missing here was removed.
+        var dayKeys: Set<String> { Set(days.map(\.day) + hrv.map(\.day) + sleeps.map(\.day)) }
     }
 
     struct Failure: LocalizedError { let errorDescription: String? }
@@ -86,7 +88,9 @@ final class MyServer: ObservableObject {
             lastSync = Date()
             await model.repo.refresh()
             // The first sync scores all of the history, later ones the engine's usual recent window.
-            let span = export.days.map(\.day).min().map { Self.daysSince($0) } ?? 0
+            let span = export.dayKeys.min().map { Self.daysSince($0) } ?? 0
+            // A request made during another pass is queued as a 21-day one, which would lose the history.
+            while saving, model.intelligence.computing { try await Task.sleep(nanoseconds: 500_000_000) }
             await model.intelligence.analyzeRecent(maxDays: saving ? min(4_000, max(21, span)) : 21,
                                                    preserveUnscoredHistory: saving)
             let nights = export.sleeps.count, workouts = export.workouts.count, weights = export.weights.count
@@ -154,11 +158,12 @@ final class MyServer: ObservableObject {
         guard !export.days.isEmpty else {   // an emptied server must not empty the phone
             throw Failure(errorDescription: String(localized: "The server has no Garmin days yet. Nothing was changed."))
         }
+        try await removeScores(from: store, keeping: export.dayKeys)
         try await store.deleteAllData(deviceId: source, keepingScoreSources: true)
         let days = Dictionary(export.days.map { ($0.day, $0) }, uniquingKeysWith: { $1 })
         let hrv = Dictionary(export.hrv.map { ($0.day, $0.ms) }, uniquingKeysWith: { $1 })
         let nights = Dictionary(export.sleeps.map { ($0.day, $0) }, uniquingKeysWith: { $1 })
-        _ = try await store.upsertDailyMetrics(Set(days.keys).union(hrv.keys).union(nights.keys).sorted().map { day in
+        _ = try await store.upsertDailyMetrics(export.dayKeys.sorted().map { day in
             let d = days[day], s = nights[day]
             return DailyMetric(day: day, totalSleepMin: s?.asleepMin, efficiency: s.flatMap(efficiency),
                                deepMin: s?.deepMin, remMin: s?.remMin, lightMin: s?.lightMin, disturbances: nil,
@@ -199,12 +204,16 @@ final class MyServer: ObservableObject {
 
     /// Removes the server's readings and the scores made from them, but no score another source supplied.
     nonisolated static func remove(from store: WhoopStore) async throws {
+        try await removeScores(from: store, keeping: [])
+        try await store.deleteAllData(deviceId: source)
+    }
+
+    nonisolated private static func removeScores(from store: WhoopStore, keeping days: Set<String>) async throws {
         let scores = "my-whoop-noop"   // where the engine keeps every computed score
-        for day in try await store.daysScored(onlyFrom: source, deviceId: scores) {
+        for day in try await store.daysScored(onlyFrom: source, deviceId: scores) where !days.contains(day) {
             _ = try await store.deleteDailyMetrics(deviceId: scores, from: day, to: day)
             _ = try await store.deleteMetricSeriesPoint(deviceId: scores, day: day, key: "sleep_performance")
         }
-        try await store.deleteAllData(deviceId: source)
     }
 
     nonisolated private static func daysSince(_ day: String) -> Int {

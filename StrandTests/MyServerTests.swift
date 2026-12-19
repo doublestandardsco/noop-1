@@ -115,8 +115,9 @@ final class MyServerTests: XCTestCase {
             dailyMetrics: [try XCTUnwrap(rows.first { $0.day == key(2) })], metricPoints: [],
             provenance: [ScoreInputProvenanceRow(day: key(2), key: "strain", sourceId: "my-whoop")],
             deviceId: "my-whoop-noop", from: key(2), to: key(2))
-        // A later sync without day 3 must not make its score unremovable.
         try await MyServer.save(export(nights: 1), into: store)
+        let synced = try await store.dailyMetrics(deviceId: "my-whoop-noop", from: key(3), to: key(0))
+        XCTAssertEqual(synced.map(\.day), [key(2), key(1)], "a day the server dropped loses its score")
         try await MyServer.remove(from: store)
         let left = try await store.dailyMetrics(deviceId: "my-whoop-noop", from: key(3), to: key(0))
         XCTAssertEqual(left.map(\.day), [key(2)])

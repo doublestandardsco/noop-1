@@ -1611,12 +1611,9 @@ final class Repository: ObservableObject {
         // computed source first, imported deviceId as the fallback. A one-second-wide window around the
         // immutable detected key uniquely identifies the row (the key never moves).
         let snapshot = await ownedSleepRowSnapshot(store: store, detectedStartTs: detectedStartTs)
-        // Fork: a server night is read-only here. It would return at the next sync, and a tombstone for it
-        // would hide a strap's real night.
-        if snapshot == nil, let server = try? await store.sleepSessions(
-            deviceId: MyServer.source, from: detectedStartTs, to: detectedStartTs, limit: 1), !server.isEmpty {
-            return nil
-        }
+        // Fork: no owner means a server night, which is read-only here, or a night already gone. A tombstone
+        // for either would hide a strap's real night.
+        guard snapshot != nil else { await refresh(); return nil }
         // Record the durable tombstone ONLY for a DETECTED night. A `userEdited` row (a hand-corrected
         // night or a manually-added nap) is never re-detected, so suppressing its window would needlessly
         // block a real future night that happens to overlap it.
