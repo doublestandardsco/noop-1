@@ -178,11 +178,15 @@ public struct DeviceRegistryStore: Sendable {
     /// row is left intact — the caller archives/removes that separately. Tables are deleted defensively
     /// with `DELETE FROM <table> WHERE deviceId = ?`; a missing table would throw, but every table here
     /// is created unconditionally by the migrator, so the set is stable.
-    public func deleteAllData(deviceId: String) throws {
+    ///
+    /// `keepingScoreSources` is for replacing a source's readings with a newer copy: scores made from it stay
+    /// attributed to it.
+    public func deleteAllData(deviceId: String, keepingScoreSources: Bool = false) throws {
         try dbQueue.write { db in
             for table in Self.deviceScopedTables {
                 try db.execute(sql: "DELETE FROM \(table) WHERE deviceId = ?", arguments: [deviceId])
             }
+            if keepingScoreSources { return }
             // Provenance also references the physical/import source separately from its computed
             // namespace. Forgetting a provider must remove those associations too.
             try db.execute(sql: "DELETE FROM scoreInputProvenance WHERE sourceId = ?",

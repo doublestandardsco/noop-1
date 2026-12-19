@@ -103,6 +103,18 @@ extension WhoopStore {
         }
     }
 
+    /// Days whose daily scores were all made from `sourceId`. A day with no recorded source is never included.
+    public func daysScored(onlyFrom sourceId: String, deviceId: String) async throws -> [String] {
+        try syncRead { db in
+            try String.fetchAll(db, sql: """
+                SELECT day FROM scoreInputProvenance
+                WHERE deviceId = ? AND key IN ('recovery', 'strain', 'sleep_performance')
+                GROUP BY day HAVING MIN(sourceId) = ? AND MAX(sourceId) = ?
+                ORDER BY day
+                """, arguments: [deviceId, sourceId, sourceId])
+        }
+    }
+
     /// Input source for one computed score. Missing means the score predates provenance storage or its
     /// attribution could not be persisted; callers must omit the badge instead of guessing.
     public func scoreInputSource(deviceId: String, day: String, key: String) async throws -> String? {

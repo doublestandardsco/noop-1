@@ -283,11 +283,6 @@ final class Repository: ObservableObject {
         return Self.rawWhoopSourceIds(activeDeviceId: deviceId, registeredWhoopIds: registeredWhoops)
     }
 
-    /// Fork: heart rate and workouts also come from the owner's server, read last so a strap wins a tie.
-    private func heartReadIds(store: WhoopStore) -> [String] {
-        rawPhysiologyReadIds(store: store) + [MyServer.source]
-    }
-
     /// Fork: the server's nights fill only the days no strap covers.
     private func fillWithServerSleep(_ nights: [CachedSleepSession], store: WhoopStore,
                                      from: Int, to: Int) async -> [CachedSleepSession] {
@@ -1245,7 +1240,7 @@ final class Repository: ObservableObject {
     func hrFingerprintUnion(from: Int, to: Int) async -> String {
         guard let store = await ensureStore() else { return "" }
         var parts: [String] = []
-        for id in heartReadIds(store: store) {
+        for id in rawPhysiologyReadIds(store: store) + [MyServer.source] {
             let fp = (try? await store.hrFingerprint(deviceId: id, from: from, to: to)) ?? (count: 0, maxTs: 0)
             parts.append("\(id):\(fp.count):\(fp.maxTs)")
         }
@@ -1257,7 +1252,7 @@ final class Repository: ObservableObject {
         // UNION the active strap + canonical so the HR trend renders whether the landed day's raw sits under
         // the re-added strap (live) or the canonical history. Deduped by ts (active strap wins) so an overlap
         // never double-counts; sorted ascending. Single-device install reads one id (byte-identical).
-        let ids = heartReadIds(store: store)
+        let ids = rawPhysiologyReadIds(store: store) + [MyServer.source]
         guard ids.count != 1 else {
             return (try? await store.hrSamples(deviceId: deviceId, from: from, to: to, limit: limit)) ?? []
         }
@@ -1323,7 +1318,7 @@ final class Repository: ObservableObject {
         // UNION all registered WHOOP straps + canonical for the trend chart. Per bucket-start the active strap wins; a
         // raw HR window almost never overlaps between the two namespaces (different time periods), so the
         // per-bucket mean stays faithful. Single-device install reads one id (byte-identical).
-        return await hrBuckets(deviceIds: heartReadIds(store: store), from: from, to: to,
+        return await hrBuckets(deviceIds: rawPhysiologyReadIds(store: store) + [MyServer.source], from: from, to: to,
                                bucketSeconds: bucketSeconds)
     }
 
@@ -2024,7 +2019,7 @@ final class Repository: ObservableObject {
         guard to > from, let store = await ensureStore() else { return .empty }
         // Default (no explicit source) → the complete worn WHOOP timeline: active, every registered prior
         // strap, then canonical history. An explicit per-source page still reads that source verbatim.
-        let unionIds: [String] = source.map { [$0] } ?? heartReadIds(store: store)
+        let unionIds: [String] = source.map { [$0] } ?? (rawPhysiologyReadIds(store: store) + [MyServer.source])
         let bucket = Self.timelineBucketSeconds(spanSeconds: to - from, targetPoints: targetPoints)
         let isRaw = bucket <= 1
 
@@ -2812,7 +2807,7 @@ final class Repository: ObservableObject {
         // row lives. Covers each raw id, its computed `-noop` sibling, Apple Health, imported lifting
         // sessions (Hevy / Liftosaur) and imported activity FILES (#29: FIT / GPX / TCX, or a successful
         // file import never appears here at all). HR is reconciled from the strap trace at the end.
-        for id in Self.workoutNamespaces(rawIds: heartReadIds(store: store)) {
+        for id in Self.workoutNamespaces(rawIds: rawPhysiologyReadIds(store: store) + [MyServer.source]) {
             rows += (try? await store.workouts(deviceId: id, from: lo, to: hi, limit: 5000)) ?? []
         }
         rows = Self.dedupWorkoutsByNaturalKey(rows)

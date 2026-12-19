@@ -214,15 +214,16 @@ public actor WhoopStore {
     /// Apple Health data" actions previously ran this same store write synchronously on the main actor and
     /// froze the UI on a large dataset. The `pairedDevice` registry row is left intact (archiving/removing
     /// it is a separate op). Async entry point; the actual write is on `deleteAllDataImpl`.
-    public func deleteAllData(deviceId: String) async throws {
-        try deleteAllDataImpl(deviceId: deviceId)
+    public func deleteAllData(deviceId: String, keepingScoreSources: Bool = false) async throws {
+        try deleteAllDataImpl(deviceId: deviceId, keepingScoreSources: keepingScoreSources)
     }
 
     /// Non-async so the synchronous `DeviceRegistryStore.deleteAllData` (a blocking GRDB write) is called
     /// directly (mirrors the syncRead/syncWrite pattern). Runs on the actor's executor, off the main
     /// thread. Builds the synchronous registry wrapper over the same GRDB writer the store owns.
-    private func deleteAllDataImpl(deviceId: String) throws {
-        try DeviceRegistryStore(dbQueue: dbWriter).deleteAllData(deviceId: deviceId)
+    private func deleteAllDataImpl(deviceId: String, keepingScoreSources: Bool) throws {
+        try DeviceRegistryStore(dbQueue: dbWriter).deleteAllData(deviceId: deviceId,
+                                                                 keepingScoreSources: keepingScoreSources)
     }
 
     /// Total on-disk size of the database — the main file plus its `-wal`/`-shm` siblings — in bytes.

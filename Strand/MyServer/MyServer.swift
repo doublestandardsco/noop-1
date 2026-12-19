@@ -87,7 +87,8 @@ final class MyServer: ObservableObject {
             await model.repo.refresh()
             // The first sync scores all of the history, later ones the engine's usual recent window.
             let span = export.days.map(\.day).min().map { Self.daysSince($0) } ?? 0
-            await model.intelligence.analyzeRecent(maxDays: saving ? min(4_000, max(21, span)) : 21)
+            await model.intelligence.analyzeRecent(maxDays: saving ? min(4_000, max(21, span)) : 21,
+                                                   preserveUnscoredHistory: saving)
             let nights = export.sleeps.count, workouts = export.workouts.count, weights = export.weights.count
             status = String(localized: "Synced \(nights) nights, \(workouts) workouts and \(weights) weights.")
         } catch {
@@ -153,7 +154,7 @@ final class MyServer: ObservableObject {
         guard !export.days.isEmpty else {   // an emptied server must not empty the phone
             throw Failure(errorDescription: String(localized: "The server has no Garmin days yet. Nothing was changed."))
         }
-        try await store.deleteAllData(deviceId: source)
+        try await store.deleteAllData(deviceId: source, keepingScoreSources: true)
         let days = Dictionary(export.days.map { ($0.day, $0) }, uniquingKeysWith: { $1 })
         let hrv = Dictionary(export.hrv.map { ($0.day, $0.ms) }, uniquingKeysWith: { $1 })
         let nights = Dictionary(export.sleeps.map { ($0.day, $0) }, uniquingKeysWith: { $1 })
@@ -199,13 +200,7 @@ final class MyServer: ObservableObject {
     /// Removes the server's readings and the scores made from them, but no score another source supplied.
     nonisolated static func remove(from store: WhoopStore) async throws {
         let scores = "my-whoop-noop"   // where the engine keeps every computed score
-        for day in try await store.dailyMetrics(deviceId: source, from: "0000-01-01", to: "9999-12-31").map(\.day) {
-            var others = false
-            for key in ["recovery", "strain", "sleep_performance"] {
-                let origin = try await store.scoreInputSource(deviceId: scores, day: day, key: key)
-                others = others || (origin != nil && origin != source)
-            }
-            guard !others else { continue }
+        for day in try await store.daysScored(onlyFrom: source, deviceId: scores) {
             _ = try await store.deleteDailyMetrics(deviceId: scores, from: day, to: day)
             _ = try await store.deleteMetricSeriesPoint(deviceId: scores, day: day, key: "sleep_performance")
         }
