@@ -733,7 +733,7 @@ final class Repository: ObservableObject {
     static let whoopSource = "my-whoop"
     static let appleHealthSource = "apple-health"
     static let healthConnectSource = "health-connect"
-    static let activityFileSource = "activity-file"
+    nonisolated static let activityFileSource = "activity-file"
 
     /// Imported wearable-export sources whose DAILY aggregates (HRV / resting HR / sleep) can be scored
     /// for a NOOP Charge/Rest on an import-only day, exactly like a live day (#823). These carry no raw HR
@@ -1534,11 +1534,10 @@ final class Repository: ObservableObject {
         let rawIds = rawPhysiologyReadIds(store: store)
         let rawComputedIds = rawComputedReadIds(store: store)
         let imported = Self.dedupBlocks(await unionRawSleepBlocks(store: store, ids: rawIds, from: lo, to: hi))
-        let computed = await fillWithServerSleep(
-            Self.dedupBlocks(await unionRawSleepBlocks(store: store, ids: rawComputedIds, from: lo, to: hi)),
-            store: store, from: lo, to: hi)
+        let computed = Self.dedupBlocks(await unionRawSleepBlocks(store: store, ids: rawComputedIds, from: lo, to: hi))
+        let nights = await fillWithServerSleep(imported + computed, store: store, from: lo, to: hi)
         let offsetSec = TimeZone.current.secondsFromGMT()
-        let blocks = (imported + computed).compactMap { s -> SleepStageTotals.HistoryBlock? in
+        let blocks = nights.compactMap { s -> SleepStageTotals.HistoryBlock? in
             let start = s.effectiveStartTs, end = s.endTs
             guard end > start else { return nil }
             let mid = start + (end - start) / 2
@@ -1617,6 +1616,12 @@ final class Repository: ObservableObject {
         // computed source first, imported deviceId as the fallback. A one-second-wide window around the
         // immutable detected key uniquely identifies the row (the key never moves).
         let snapshot = await ownedSleepRowSnapshot(store: store, detectedStartTs: detectedStartTs)
+        // Fork: a server night is read-only here. It would return at the next sync, and a tombstone for it
+        // would hide a strap's real night.
+        if snapshot == nil, let server = try? await store.sleepSessions(
+            deviceId: MyServer.source, from: detectedStartTs, to: detectedStartTs, limit: 1), !server.isEmpty {
+            return nil
+        }
         // Record the durable tombstone ONLY for a DETECTED night. A `userEdited` row (a hand-corrected
         // night or a manually-added nap) is never re-detected, so suppressing its window would needlessly
         // block a real future night that happens to overlap it.

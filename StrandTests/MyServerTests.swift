@@ -107,6 +107,32 @@ final class MyServerTests: XCTestCase {
         XCTAssertEqual(after.count, 2)
     }
 
+    func testDisconnectRemovesItsScoresButNotAnotherSources() async throws {
+        let (store, repo, rows) = try await score(nights: 3)
+        XCTAssertEqual(rows.count, 3)
+        // Day 2 was really scored from a strap.
+        try await store.persistComputedScores(
+            dailyMetrics: [try XCTUnwrap(rows.first { $0.day == key(2) })], metricPoints: [],
+            provenance: [ScoreInputProvenanceRow(day: key(2), key: "strain", sourceId: "my-whoop")],
+            deviceId: "my-whoop-noop", from: key(2), to: key(2))
+        try await MyServer.remove(from: store)
+        let left = try await store.dailyMetrics(deviceId: "my-whoop-noop", from: key(3), to: key(0))
+        XCTAssertEqual(left.map(\.day), [key(2)])
+        let nights = await repo.allSleepSessions()
+        XCTAssertTrue(nights.isEmpty)
+    }
+
+    func testDeletingAServerNightHidesNothing() async throws {
+        let (_, repo, _) = try await score(nights: 1)
+        let found = await repo.allSleepSessions()
+        let night = try XCTUnwrap(found.first)
+        let key = Repository.dismissedSleepDefaultsKey
+        let before = UserDefaults.standard.stringArray(forKey: key)
+        let undo = await repo.deleteSleepSession(detectedStartTs: night.startTs, endTs: night.endTs)
+        XCTAssertNil(undo)
+        XCTAssertEqual(UserDefaults.standard.stringArray(forKey: key), before)
+    }
+
     func testOnlyHttpsAddressesAreAccepted() {
         XCTAssertNotNil(MyServer.serverURL(" https://noop.example.com "))
         for bad in ["http://noop.example.com", "noop.example.com", "https://", "https://me:pw@noop.example.com", ""] {

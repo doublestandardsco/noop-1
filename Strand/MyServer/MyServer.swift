@@ -76,16 +76,18 @@ final class MyServer: ObservableObject {
             guard let store = await model.repo.storeHandle() else {
                 throw Failure(errorDescription: String(localized: "No local store."))
             }
-            try await Self.save(export, into: store)
-            if saving {
+            if saving {   // before any data, so imported data always has a Disconnect button
                 guard Self.store(login) else {
                     throw Failure(errorDescription: String(localized: "Could not save the token."))
                 }
                 isConnected = true
             }
+            try await Self.save(export, into: store)
             lastSync = Date()
             await model.repo.refresh()
-            await model.intelligence.analyzeRecent()
+            // The first sync scores all of the history, later ones the engine's usual recent window.
+            let span = export.days.map(\.day).min().map { Self.daysSince($0) } ?? 0
+            await model.intelligence.analyzeRecent(maxDays: saving ? min(4_000, max(21, span)) : 21)
             let nights = export.sleeps.count, workouts = export.workouts.count, weights = export.weights.count
             status = String(localized: "Synced \(nights) nights, \(workouts) workouts and \(weights) weights.")
         } catch {
@@ -97,17 +99,20 @@ final class MyServer: ObservableObject {
         guard !busy else { return }
         busy = true
         defer { busy = false }
+        do {
+            guard let store = await model.repo.storeHandle() else {
+                throw Failure(errorDescription: String(localized: "No local store."))
+            }
+            try await Self.remove(from: store)
+        } catch {
+            status = error.localizedDescription; return   // still connected, so it can be tried again
+        }
         let deleted = SecItemDelete(Self.keychain as CFDictionary)
         guard deleted == errSecSuccess || deleted == errSecItemNotFound else {
             status = String(localized: "Could not remove the saved token. Try again."); return
         }
         isConnected = false
-        do {
-            try await model.repo.storeHandle()?.deleteAllData(deviceId: Self.source)
-            status = String(localized: "Disconnected.")
-        } catch {
-            status = error.localizedDescription
-        }
+        status = String(localized: "Disconnected.")
         await model.repo.refresh()
         await model.intelligence.analyzeRecent()
     }
@@ -139,6 +144,7 @@ final class MyServer: ObservableObject {
     // MARK: Save
 
     /// Replaces the last copy with the server's full history, so its corrections and removals arrive too.
+    /// shortcut: not one transaction, so an interrupted sync shows gaps until the next app open repeats it.
     /// Writes raw readings only. Charge, Effort and Rest are NOOP's own work, done afterwards.
     ///
     /// The source is deliberately NOT registered as a device. A registered device with heart rate can own a
@@ -188,6 +194,28 @@ final class MyServer: ObservableObject {
             MetricPoint(day: Repository.localDayKey(Date(timeIntervalSince1970: TimeInterval($0.at))),
                         key: "weight", value: $0.kg)
         }, deviceId: source)
+    }
+
+    /// Removes the server's readings and the scores made from them, but no score another source supplied.
+    nonisolated static func remove(from store: WhoopStore) async throws {
+        let scores = "my-whoop-noop"   // where the engine keeps every computed score
+        for day in try await store.dailyMetrics(deviceId: source, from: "0000-01-01", to: "9999-12-31").map(\.day) {
+            var others = false
+            for key in ["recovery", "strain", "sleep_performance"] {
+                let origin = try await store.scoreInputSource(deviceId: scores, day: day, key: key)
+                others = others || (origin != nil && origin != source)
+            }
+            guard !others else { continue }
+            _ = try await store.deleteDailyMetrics(deviceId: scores, from: day, to: day)
+            _ = try await store.deleteMetricSeriesPoint(deviceId: scores, day: day, key: "sleep_performance")
+        }
+        try await store.deleteAllData(deviceId: source)
+    }
+
+    nonisolated private static func daysSince(_ day: String) -> Int {
+        let format = DateFormatter()
+        format.locale = Locale(identifier: "en_US_POSIX"); format.dateFormat = "yyyy-MM-dd"
+        return format.date(from: day).map { Int(Date().timeIntervalSince($0) / 86_400) + 1 } ?? 0
     }
 
     /// Asleep share of time in bed, 0 to 1, the scale the Rest score expects.
